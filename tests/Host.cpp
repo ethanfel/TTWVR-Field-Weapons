@@ -54,6 +54,65 @@ void testPouch(host::Ptr base,bool current) {
     }
 }
 
+void testChamber(host::Ptr base,bool current) {
+    static unsigned char pistol{};
+    auto tracks=[](host::Ptr gun) { return gun==&pistol; };
+    if (!current) { assert(!host::installChamberCheck(tracks)); return; }
+    host::Ptr sites[]{base+0x39c512,base+0x39ce2f};
+    int original[2];
+    for (int i=0;i<2;++i) std::memcpy(&original[i],sites[i]+1,4);
+    const int foreign=original[1]+1;
+    writeBytes(sites[1]+1,&foreign,4);
+    assert(!host::installChamberCheck(tracks) && !std::memcmp(sites[0]+1,&original[0],4));
+    writeBytes(sites[1]+1,&original[1],4);
+    assert(host::installChamberCheck(tracks) && host::installChamberCheck(tracks));
+
+    // Isolate the host's existing veto from the additional check in this mock process.
+    const unsigned char allow[]{0x30,0xc0,0xc3}, veto[]{0xb0,0x01,0xc3};
+    auto native=base+0x399d50;
+    unsigned char saved[sizeof allow];
+    std::memcpy(saved,native,sizeof saved);
+    auto active=reinterpret_cast<host::Ptr*>(base+0x1c11fa4);
+    auto mag=reinterpret_cast<host::Ptr*>(base+0x1c11f8c);
+    auto slide=reinterpret_cast<host::Ptr*>(base+0x1c11f90);
+    *mag=*slide=&pistol;
+    base[0x1c11f3d]=1;
+    *reinterpret_cast<int*>(base+0x1c12130)=8;
+    for (auto site:sites) {
+        int rel;
+        std::memcpy(&rel,site+1,4);
+        auto blocked=reinterpret_cast<bool (__cdecl*)()>(site+5+rel);
+        writeBytes(native,allow,sizeof allow);
+        *active=&pistol;
+        base[0x124bf58]=0;
+        assert(blocked());
+        base[0x124bf58]=1;
+        assert(!blocked());
+        base[0x124bf58]=0;
+        base[0x1c120f7]=1;
+        assert(!blocked()); // open-bolt profile
+        base[0x1c120f7]=0;
+        base[0x1c12930]=1;
+        assert(!blocked()); // cylinder tracks individual chambers
+        base[0x1c12930]=0;
+        *reinterpret_cast<int*>(base+0x1c1212c)=4;
+        assert(!blocked()); // native magazine ejection
+        *reinterpret_cast<int*>(base+0x1c1212c)=0;
+        *slide=nullptr;
+        assert(!blocked()); // no physical slide
+        *slide=&pistol;
+        *active=base;
+        assert(!blocked()); // another gun is active
+        *active=nullptr;
+        assert(!blocked());
+        writeBytes(native,veto,sizeof veto);
+        assert(blocked()); // original veto always wins
+    }
+    writeBytes(native,saved,sizeof saved);
+    *active=*mag=*slide=nullptr;
+    base[0x1c11f3d]=0;
+}
+
 int wmain(int argc,wchar_t** argv) {
     host::ReloadState saved{};
     saved.magazine=0;
@@ -137,6 +196,7 @@ int wmain(int argc,wchar_t** argv) {
         assert(host::readHolsterReload(gun,3,savedAmmo,read) && savedAmmo==ammoID && read.magazine==0);
         assert(!host::readHolsterReload(gun,4,savedAmmo,read));
     }
+    testChamber(base,current);
     testPouch(base,current);
     for (auto slot : slots) {
         assert(*slot!=prior);
@@ -157,6 +217,6 @@ int wmain(int argc,wchar_t** argv) {
             assert(!poll(nullptr,frame) && !host::input(hand).tracked);
         }
     }
-    std::printf("TTWVR %s: incompatible code rejected, both input chains and pouch return branches passed\n",host::version());
+    std::printf("TTWVR %s: input, reload, chamber compatibility and pouch checks passed\n",host::version());
     return 0;
 }

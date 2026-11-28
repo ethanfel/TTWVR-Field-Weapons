@@ -1,8 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../src/Motion.h"
+#include "../src/HolsterGrace.h"
 #include "../src/Impact.h"
 #include <cassert>
 int main() {
+    HolsterGrace grace;
+    grace.drawSlot=7;
+    grace.sample(7,50);
+    grace.sample(0,100);
+    assert(grace.recent(150,2000)==0);
+    grace.sample(7,200);
+    grace.sample(6,300);
+    grace.sample(6,600);
+    grace.sample(0,610);
+    assert(grace.recent(615,0)==0);
+    assert(grace.recent(2600,2000)==6);
+    assert(grace.recent(2601,2000)==0);
+    grace.sample(5,UINT32_MAX-250);
+    assert(grace.recent(249,500)==5);
+    assert(grace.recent(250,500)==0);
+
     assert(impact::damage(12,0)==0);
     assert(impact::damage(3,impact::minimumSpeed)==0);
     assert(impact::damage(0,5)==0 && impact::damage(-1,5)==0);

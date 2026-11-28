@@ -22,17 +22,19 @@ std::vector<Attempt> attempts;
 uint32_t lastScan;
 Ptr currentCell;
 
-bool nearOpponent(Ptr actor,Ptr target,Ptr cell) {
+Ptr nearbyOpponent(Ptr actor,Ptr cell) {
+    // High-process entries also include effects such as limb explosions.
     if (type(actor)!=0x3b || actor==player() || field<bool>(actor,0x18d) ||
-        !field<bool>(actor,0x104) || ptr(actor,0x128)!=target ||
-        !target || (type(target)!=0x3b && type(target)!=0x3c) ||
-        field<unsigned>(actor,0x108)!=0 || field<unsigned>(target,0x108)!=0 ||
-        ptr(actor,0x40)!=cell || ptr(target,0x40)!=cell) return false;
+        !field<bool>(actor,0x104) || field<unsigned>(actor,0x108)!=0 ||
+        ptr(actor,0x40)!=cell) return nullptr;
+    Ptr target=ptr(actor,0x128);
+    if ((type(target)!=0x3b && type(target)!=0x3c) ||
+        field<unsigned>(target,0x108)!=0 || ptr(target,0x40)!=cell) return nullptr;
     Ptr process=ptr(actor,0x68);
     if (!process || field<unsigned char>(process,0x28)!=0 || field<unsigned char>(process,0x13c)!=0)
-        return false;
+        return nullptr;
     float distance=(field<Vec>(actor,0x30)-field<Vec>(target,0x30)).length();
-    return distance>=55.f && distance<=350.f;
+    return distance>=55.f && distance<=350.f ? target : nullptr;
 }
 bool pistol(Ptr weapon) {
     if (type(weapon)!=0x28) return false;
@@ -99,8 +101,8 @@ bool atRelease(Ptr actor) {
     return false;
 }
 void advance(Attempt& attempt,Ptr cell,Released released) {
-    Ptr actor=lookup(attempt.actor),target=lookup(attempt.target),weapon=lookup(attempt.weapon);
-    if (!nearOpponent(actor,target,cell) || !pistol(weapon) || equipped(actor)!=weapon) {
+    Ptr actor=lookup(attempt.actor),target=nearbyOpponent(actor,cell),weapon=lookup(attempt.weapon);
+    if (!target || target!=lookup(attempt.target) || !pistol(weapon) || equipped(actor)!=weapon) {
         trace("npc_throw_cancel actor=%08x reason=combat_or_equipment",attempt.actor);
         attempt.waiting=false;
         return;
@@ -142,8 +144,8 @@ void advance(Attempt& attempt,Ptr cell,Released released) {
     } else trace("npc_throw_cancel actor=%08x reason=drop_failed",attempt.actor);
 }
 void consider(Ptr actor,Ptr cell,uint32_t now) {
-    Ptr target=ptr(actor,0x128);
-    if (!nearOpponent(actor,target,cell)) return;
+    Ptr target=nearbyOpponent(actor,cell);
+    if (!target) return;
     Ptr weapon=equipped(actor);
     if (!pistol(weapon) || !drawn(actor)) return;
     auto previous=std::find_if(attempts.begin(),attempts.end(),

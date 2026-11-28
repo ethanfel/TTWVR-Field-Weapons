@@ -41,6 +41,21 @@ bool reloadActive(Ptr gun) {
     return reloadCache && base[0x1c11f3d] && *reinterpret_cast<Ptr*>(base+0x1c11fa4)==gun;
 }
 
+using ShotCheck=bool (__cdecl*)();
+ShotCheck nativeShotBlocked;
+bool (*tracksChamber)(Ptr);
+bool __cdecl shotBlocked() {
+    if (nativeShotBlocked()) return true;
+    Ptr gun=*reinterpret_cast<Ptr*>(base+0x1c11fa4);
+    if (!gun || !tracksChamber(gun) || !reloadActive(gun)) return false;
+    Ptr magazine=*reinterpret_cast<Ptr*>(base+0x1c11f8c);
+    Ptr slide=*reinterpret_cast<Ptr*>(base+0x1c11f90);
+    const bool openBolt=base[0x1c120f7], cylinder=base[0x1c12930];
+    const bool chambered=base[0x124bf58], seated=*reinterpret_cast<int*>(base+0x1c1212c)==0;
+    const int rounds=*reinterpret_cast<int*>(base+0x1c12130);
+    return magazine && slide && !openBolt && !cylinder && seated && rounds>0 && !chambered;
+}
+
 // Observe only TTWVR's physical slot action. Wheel, keyboard and inventory equips
 // never enter this call. The game thread checks which exact stack was drawn.
 constexpr DWORD clockMask = 0x00ffffff;
@@ -146,6 +161,30 @@ bool connect() {
 bool readReload(Ptr gun,ReloadState& state) {
     using Fn=bool (__cdecl*)(ReloadState*);
     return reloadActive(gun) && reinterpret_cast<Fn>(base+0x3a9ad0)(&state);
+}
+bool installChamberCheck(bool (*tracksWeapon)(Ptr)) {
+    if (!reloadCache || !tracksWeapon) return false;
+    if (nativeShotBlocked) return tracksChamber==tracksWeapon;
+    // The shot veto and dry-trigger feedback both consult this predicate.
+    Ptr predicate=base+0x399d50;
+    Ptr calls[]{base+0x39c512,base+0x39ce2f};
+    for (Ptr site:calls) {
+        int expected=int(predicate-(site+5));
+        if (*site!=0xe8 || std::memcmp(site+1,&expected,4) || std::memcmp(site+5,"\x84\xc0\x74",3)) return false;
+    }
+    // Both call sites share one code page. Validate both before installing either.
+    DWORD old,ignored;
+    SIZE_T span=calls[1]+5-calls[0];
+    if (!VirtualProtect(calls[0],span,PAGE_EXECUTE_READWRITE,&old)) return false;
+    nativeShotBlocked=reinterpret_cast<ShotCheck>(predicate);
+    tracksChamber=tracksWeapon;
+    for (Ptr site:calls) {
+        auto rel=DWORD(reinterpret_cast<uintptr_t>(shotBlocked)-reinterpret_cast<uintptr_t>(site+5));
+        std::memcpy(site+1,&rel,4);
+    }
+    FlushInstructionCache(GetCurrentProcess(),calls[0],span);
+    VirtualProtect(calls[0],span,old,&ignored);
+    return true;
 }
 bool observeReloadSlots(int (*slotForWornCopy)(Ptr)) {
     if (!reloadCache || !slotForWornCopy) return false;

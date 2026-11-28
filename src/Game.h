@@ -23,7 +23,7 @@ inline Ptr lookup(unsigned formID) {
         if (field<unsigned>(entry,4)==formID) return ptr(entry,8);
     return nullptr;
 }
-// ProcessManager's high-process range contains the actors currently simulated in full.
+// ProcessManager's high-process range includes actors and other mobile references.
 struct HighActors {
     Ptr entries{};
     unsigned begin{},end{};

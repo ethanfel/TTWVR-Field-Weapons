@@ -5,12 +5,15 @@
 #include "Api.h"
 #include "Game.h"
 #include "Host.h"
+#include "HolsterGrace.h"
 #include "Impact.h"
 #include "Stagger.h"
 #include "NpcThrow.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdarg>
 #include <cmath>
+#include <cstdlib>
 
 namespace {
 using namespace game;
@@ -26,9 +29,10 @@ void *addAmmo,*removeAmmo,*readSlot,*writeSlot,*keyOwner,*selectAmmo;
 void *readAction,*writeAction,*ownedLabel,*assignSlot,*pouchSound;
 void *getClaim,*exchangeClaim;
 unsigned lastFocus;
-Ptr watchedReloadForm;
+std::atomic<Ptr> watchedReloadForm{};
+bool tracksReload(Ptr form) { return form && form==watchedReloadForm.load(); }
 int wornReloadSlot(Ptr form) {
-    if (!form || form!=watchedReloadForm) return -2; // use TTWVR's ordinary lookup
+    if (!tracksReload(form)) return -2; // use TTWVR's ordinary lookup
     Ptr entry=ptr(ptr(player(),0x68),0x114);
     if (ptr(entry,8)!=form) return -2;
     for (Ptr node=ptr(entry,0);node;node=ptr(node,4)) {
@@ -38,6 +42,7 @@ int wornReloadSlot(Ptr form) {
     return -2;
 }
 bool extended,physicalStore,anyOwnedSlot,holdToKeep,watchDraws;
+DWORD holsterGraceMs;
 constexpr DWORD keepHoldMs=1000;
 bool initialized,ready,loaded,npcReady;
 unsigned gated, reported{};
@@ -54,6 +59,7 @@ struct Loan {
     bool nativeHolster{};
     Equipment before;
     HandMotion motion;
+    HolsterGrace holsterGrace;
     Vec angles{};
     bool armedKeep{}, holdingKeep{};
     Clip clip{}, returningClip{};
@@ -151,6 +157,7 @@ end)");
     if (!gameplay || !materialize || !holster || !readClip || !readAmmo || !fundedClip || !writeClip ||
         !available || !addAmmo || !removeAmmo || !selectAmmo || !host::connect()) return false;
     host::observeReloadSlots(wornReloadSlot);
+    log("empty_chamber_check=%d",host::installChamberCheck(tracksReload));
     pouchSound=scripts->compile(R"(ref ammo
 ref cue
 begin Function {ammo}
@@ -164,6 +171,12 @@ end)");
     log("ammo_pouch_audio=%d",pouchSound && host::observePouchReturns());
     holdToKeep=GetPrivateProfileIntA("Holsters","HoldToKeep",1,ini)!=0;
     physicalStore=GetPrivateProfileIntA("Holsters","PhysicalHolstering",0,ini)!=0;
+    char grace[64]{};
+    GetPrivateProfileStringA("Holsters","HolsterGraceSeconds","0",grace,sizeof grace,ini);
+    char* end{};
+    double seconds=std::strtod(grace,&end);
+    if (*end=='\0' && seconds>0 && seconds<=MAXDWORD/1000.0)
+        holsterGraceMs=static_cast<DWORD>(std::llround(seconds*1000));
     anyOwnedSlot=GetPrivateProfileIntA("Holsters","ReturnOwnedAtAnySlot",0,ini)!=0;
     keyOwner=scripts->compile("int slot\nbegin Function {slot}\n SetFunctionValue (GetHotkeyItemRef slot)\nend");
     bool throwable=GetPrivateProfileIntA("Holsters","ThrowableWeapons",0,ini)!=0;
@@ -789,6 +802,7 @@ void followHolster(Ptr pc,DWORD now) {
     if (!extended || (quantity(worn)!=1 && !splitOne(itemEntry(pc,form),worn,true))) return;
     loan={};
     loan.base=form; loan.stack=worn; loan.hand=hand; loan.slot=slot; loan.nativeHolster=true;
+    loan.holsterGrace.drawSlot=slot;
     loan.cell=ptr(pc,0x40); loan.clip=clip; loan.armedKeep=!input.keep;
     loan.equipSince=now;
     log("holster_draw base=%08x hand=%d slot=%d clip=%d magazine_in=%d magazine_rounds=%d",
@@ -798,6 +812,7 @@ void followHolster(Ptr pc,DWORD now) {
 void frame() {
     Ptr pc=player();
     if (!pc || !ptr(pc,0x40)) {
+        loan.holsterGrace.lastSlot=0;
         flights.clear();
         return;
     }
@@ -834,6 +849,7 @@ void frame() {
         if (ptr(pc,0x40)!=loan.cell) { cancel("cell change"); return; }
         Value mode=call(gameplay);
         if (!input.tracked || mode.type!=1 || !mode.number) {
+            loan.holsterGrace.lastSlot=0;
             loan.motion.clear(); loan.holdingKeep=false; loan.armedKeep=false; return;
         }
         if (loan.equipping && !finishEquip(pc,now)) return;
@@ -844,6 +860,9 @@ void frame() {
         Vec velocity{};
         if (validPoint) velocity=loan.motion.step(point,origin,now);
         else loan.motion.clear();
+        if (!validPoint) loan.holsterGrace.lastSlot=0;
+        else if (input.grip && physicalStore && holsterGraceMs)
+            loan.holsterGrace.sample(host::holsterAt(pc,h),now);
         if (!input.grip) {
             // A Pip-Boy assignment can also replace the home while the field
             // copy is held. The exact worn stack owns a slot only if it carries its hotkey.
@@ -854,6 +873,14 @@ void frame() {
             if (physicalStore) {
                 int touched=host::holsterAt(pc,h);
                 if (storeAtHolster(pc,touched)) return;
+                if (!touched) {
+                    int recent=loan.holsterGrace.recent(now,holsterGraceMs);
+                    DWORD age=now-loan.holsterGrace.lastTouch;
+                    if (recent && storeAtHolster(pc,recent)) {
+                        log("holster_grace_release hand=%d touched=%d age_ms=%lu",h,recent,age);
+                        return;
+                    }
+                }
                 log("holster_miss hand=%d home=%d touched=%d pose=%d",h,loan.slot,touched,validPoint);
             }
             if (holdToKeep && loan.holdingKeep && input.keep && now-loan.keepSince>=keepHoldMs) {
@@ -904,8 +931,8 @@ void __cdecl message(Message* msg) {
         if (!loaded) return;
         if (!initialized) {
             initialized=true; ready=initialize();
-            log("version=%s host=%s ready=%d impacts=%d npc_throws=%d throwable_holsters=%d physical_holstering=%d any_owned_slot=%d hold_to_keep=%d",
-                FIELD_WEAPONS_VERSION,host::version(),ready,hasContact!=nullptr,npcReady,extended,physicalStore,anyOwnedSlot,holdToKeep);
+            log("version=%s host=%s ready=%d impacts=%d npc_throws=%d throwable_holsters=%d physical_holstering=%d any_owned_slot=%d hold_to_keep=%d holster_grace_ms=%lu",
+                FIELD_WEAPONS_VERSION,host::version(),ready,hasContact!=nullptr,npcReady,extended,physicalStore,anyOwnedSlot,holdToKeep,holsterGraceMs);
         }
         if (ready) frame();
     }
@@ -913,7 +940,7 @@ void __cdecl message(Message* msg) {
 }
 extern "C" __declspec(dllexport) bool NVSEPlugin_Query(const NVSE* n,Info* info) {
     if (!n || !info) return false;
-    *info={1,"TTWVR Field Weapons",18};
+    *info={1,"TTWVR Field Weapons",21};
     return !n->isEditor && n->runtime==0x040020d0 && n->version>=6;
 }
 extern "C" __declspec(dllexport) bool NVSEPlugin_Load(const NVSE* n) {
