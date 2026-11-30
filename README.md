@@ -4,7 +4,7 @@ Pick up a loose gun or melee weapon in Fallout: New Vegas VR and use it immediat
 
 ## Install
 
-1. Set up Tale of Two Realities VR **1.1.8** (1.1.7 also supported), xNVSE and JIP LN NVSE. NPC throws also use kNVSE Animation Plugin.
+1. Set up Tale of Two Realities VR **1.1.9** (1.1.7 and 1.1.8 also supported), xNVSE and JIP LN NVSE. NPC throws also use kNVSE Animation Plugin.
 2. Install the [Field Weapons release ZIP](https://github.com/ethanfel/TTWVR-Field-Weapons/releases) through your mod manager, or extract it into the game’s `Data` folder. The DLL and settings file go in `Data/NVSE/Plugins/`.
 
 To upgrade, replace the previous Field Weapons ZIP in your mod manager.
@@ -19,7 +19,7 @@ To upgrade, replace the previous Field Weapons ZIP in your mod manager.
 
 A/X still operates TTWVR’s native controls. On the 10mm pistol it can eject the magazine. Release A/X before releasing grip to drop or throw after using that control.
 
-Dropping a gun leaves its loaded rounds with it. On TTWVR 1.1.8, a 10mm pistol dropped with a loaded magazine and an empty chamber still needs to be chambered after pickup. Pulling the trigger while the chamber is empty keeps every round in the magazine.
+Dropping a gun leaves its loaded rounds with it. On TTWVR 1.1.8 and 1.1.9, a 10mm pistol dropped with a loaded magazine and an empty chamber still needs to be chambered after pickup. Pulling the trigger while the chamber is empty keeps every round in the magazine.
 
 To store ammunition separately, eject the magazine and pick it up. Returning rounds to the ammo pouch plays that ammo type’s pickup sound. On a 10mm pistol the chambered round stays in the gun. Dropping a borrowed weapon restores your previous one when its inventory copy can be identified. Condition and installed mods stay with the dropped weapon.
 

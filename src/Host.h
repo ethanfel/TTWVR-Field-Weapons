@@ -4,7 +4,7 @@
 namespace host {
 using Ptr = unsigned char*;
 struct Input { bool tracked, grip, keep; };
-// TTWVR 1.1.8 uses this value type when transferring a gun between hands.
+// TTWVR 1.1.8 and 1.1.9 use this value type when transferring a gun between hands.
 struct ReloadState {
     int live{};
     unsigned char magazine{1}, padding[3]{};

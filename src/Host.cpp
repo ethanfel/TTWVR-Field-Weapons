@@ -5,40 +5,22 @@
 #include <algorithm>
 #include <cstring>
 #include "Host.h"
+#include "HostLayout.h"
 
 namespace host {
 namespace {
-struct GrabSlot { unsigned active, hand, object; };
-struct Layout {
-    const char* version;
-    unsigned timestamp, imageSize;
-    unsigned xrTable, vrTable, xrValidStore, vrValidStore;
-    GrabSlot primary, secondary;
-    unsigned take, draw, drawHand, physicalPose, manager;
-    unsigned holsterActionCall, holsterAction, handSlots, nearestHolster;
-    unsigned magazineReturn, spareReturn;
-};
-constexpr Layout layouts[] = {
-    {"1.1.8", 0x6b07a53e, 0x1ffa000,
-     0xcf62e8, 0xcf6450, 0x8302bb, 0x80b0f4,
-     {0x1744d05,0x1240ed8,0x1745ae0}, {0x1744dd4,0x1744dd8,0x1744ddc},
-     0x1dc4a0, 0x237590, 0x1243e84, 0x84d1b0, 0x1f8cbe0, 0x237aab, 0x23e7c0, 0x1243fcc, 0x23cbd0, 0x3d2132, 0x3d4c80},
-    {"1.1.7", 0x6afa9b4f, 0x1d84000,
-     0xaf3568, 0xaf36d0, 0x6f0e9b, 0x6cbbb4,
-     {0x1538805,0x1035e60,0x15395e0}, {0x15388d4,0x15388d8,0x15388dc},
-     0x1cd9e0, 0x2259b0, 0x1038d74, 0x70acb0, 0x1d1fab0, 0x225ecb, 0x22a440, 0x1038e1c, 0x229680, 0x3b4a4c, 0x3b729e},
-};
+using namespace detail;
 Ptr base;
 const Layout* layout;
-bool reloadCache;
+const ReloadLayout* reload;
 using WeaponSlot=int (__cdecl*)(Ptr);
 int (*wornReloadSlot)(Ptr);
 int __cdecl reloadSlot(Ptr gun) {
     int exact=wornReloadSlot ? wornReloadSlot(gun) : -2;
-    return exact>=-1 ? exact : reinterpret_cast<WeaponSlot>(base+0x23a000)(gun);
+    return exact>=-1 ? exact : reinterpret_cast<WeaponSlot>(base+reload->slot)(gun);
 }
 bool reloadActive(Ptr gun) {
-    return reloadCache && base[0x1c11f3d] && *reinterpret_cast<Ptr*>(base+0x1c11fa4)==gun;
+    return reload && base[reload->active] && *reinterpret_cast<Ptr*>(base+reload->gun)==gun;
 }
 
 using ShotCheck=bool (__cdecl*)();
@@ -46,13 +28,13 @@ ShotCheck nativeShotBlocked;
 bool (*tracksChamber)(Ptr);
 bool __cdecl shotBlocked() {
     if (nativeShotBlocked()) return true;
-    Ptr gun=*reinterpret_cast<Ptr*>(base+0x1c11fa4);
+    Ptr gun=*reinterpret_cast<Ptr*>(base+reload->gun);
     if (!gun || !tracksChamber(gun) || !reloadActive(gun)) return false;
-    Ptr magazine=*reinterpret_cast<Ptr*>(base+0x1c11f8c);
-    Ptr slide=*reinterpret_cast<Ptr*>(base+0x1c11f90);
-    const bool openBolt=base[0x1c120f7], cylinder=base[0x1c12930];
-    const bool chambered=base[0x124bf58], seated=*reinterpret_cast<int*>(base+0x1c1212c)==0;
-    const int rounds=*reinterpret_cast<int*>(base+0x1c12130);
+    Ptr magazine=*reinterpret_cast<Ptr*>(base+reload->magazine);
+    Ptr slide=*reinterpret_cast<Ptr*>(base+reload->slide);
+    const bool openBolt=base[reload->openBolt], cylinder=base[reload->cylinder];
+    const bool chambered=base[reload->chambered], seated=*reinterpret_cast<int*>(base+reload->magazineState)==0;
+    const int rounds=*reinterpret_cast<int*>(base+reload->rounds);
     return magazine && slide && !openBolt && !cylinder && seated && rounds>0 && !chambered;
 }
 
@@ -77,12 +59,13 @@ void __cdecl observeSlot(int hand,int slot,unsigned a,unsigned b,unsigned c,unsi
     holsterEvents[hand].store(accepted ? ((GetTickCount()&clockMask)<<8)|unsigned(slot+1) : 0);
 }
 bool matches(const Layout& candidate) {
+    const unsigned char xrStore[]{0x88,candidate.xrStoreModRM,0x2c,0x01,0,0};
     const unsigned char validStore[]{0x88,0x86,0x2c,0x01,0,0};
-    const unsigned char takeStart[]{0x53,0x55,0x56,0xe8};
+    const unsigned char takeStart[]{0x53,0x55,candidate.takePush,0xe8};
     const unsigned char takeAfterCall[]{0x8b,0xe8,0x85,0xed,0x0f,0x84};
     const unsigned char drawStart[]{0x55,0x8b,0xec,0x6a,0xfe,0x68};
     const unsigned char poseStart[]{0x83,0xec,0x70,0xa1};
-    return !std::memcmp(base+candidate.xrValidStore,validStore,sizeof validStore) &&
+    return !std::memcmp(base+candidate.xrValidStore,xrStore,sizeof xrStore) &&
            !std::memcmp(base+candidate.vrValidStore,validStore,sizeof validStore) &&
            !std::memcmp(base+candidate.take,takeStart,sizeof takeStart) &&
            !std::memcmp(base+candidate.take+8,takeAfterCall,sizeof takeAfterCall) &&
@@ -141,18 +124,23 @@ bool connect() {
         bool vr=Reader<1>::attach(candidate.vrTable);
         if (xr || vr) {
             layout=&candidate;
-            // Older hosts use Fallout's equipped clip. 1.1.8 also restores a
+            // Hosts since 1.1.8 also restore a
             // per-slot reload record, including live/spent shells and the action.
             const unsigned char capture[]{0x83,0xec,0x34,0x80,0x3d};
             const unsigned char remember[]{0x56,0xff,0x74,0x24,0x10,0xe8};
             const unsigned char restore[]{0x83,0xec,0x38,0x83,0x3d};
             const unsigned char slot[]{0x83,0xec,0x1c,0xa1};
-            reloadCache=candidate.timestamp==0x6b07a53e &&
-                !std::memcmp(base+0x3a9ad0,capture,sizeof capture) &&
-                !std::memcmp(base+0x3b8f30,remember,sizeof remember) &&
-                !std::memcmp(base+0x39a9a0,restore,sizeof restore) &&
-                !std::memcmp(base+0x39a9c6,"\xe8\x85\x75\x00\x00",5) &&
-                !std::memcmp(base+0x23a000,slot,sizeof slot);
+            const auto* r=candidate.reload;
+            if (r && !std::memcmp(base+r->capture,capture,sizeof capture) &&
+                !std::memcmp(base+r->remember,remember,sizeof remember) &&
+                !std::memcmp(base+r->restore,restore,sizeof restore) &&
+                !std::memcmp(base+r->slot,slot,sizeof slot)) {
+                Ptr call=base+r->restoreFindCall;
+                int displacement;
+                std::memcpy(&displacement,call+1,4);
+                if (call[0]==0xe8 && displacement==int(r->find)-int(r->restoreFindCall+5))
+                    reload=r;
+            }
         }
         break;
     }
@@ -160,19 +148,19 @@ bool connect() {
 }
 bool readReload(Ptr gun,ReloadState& state) {
     using Fn=bool (__cdecl*)(ReloadState*);
-    return reloadActive(gun) && reinterpret_cast<Fn>(base+0x3a9ad0)(&state);
+    return reloadActive(gun) && reinterpret_cast<Fn>(base+reload->capture)(&state);
 }
 bool installChamberCheck(bool (*tracksWeapon)(Ptr)) {
-    if (!reloadCache || !tracksWeapon) return false;
+    if (!reload || !tracksWeapon) return false;
     if (nativeShotBlocked) return tracksChamber==tracksWeapon;
     // The shot veto and dry-trigger feedback both consult this predicate.
-    Ptr predicate=base+0x399d50;
-    Ptr calls[]{base+0x39c512,base+0x39ce2f};
+    Ptr predicate=base+reload->veto;
+    Ptr calls[]{base+reload->fireCheck,base+reload->dryCheck};
     for (Ptr site:calls) {
         int expected=int(predicate-(site+5));
         if (*site!=0xe8 || std::memcmp(site+1,&expected,4) || std::memcmp(site+5,"\x84\xc0\x74",3)) return false;
     }
-    // Both call sites share one code page. Validate both before installing either.
+    // Validate both call sites before installing either.
     DWORD old,ignored;
     SIZE_T span=calls[1]+5-calls[0];
     if (!VirtualProtect(calls[0],span,PAGE_EXECUTE_READWRITE,&old)) return false;
@@ -187,18 +175,18 @@ bool installChamberCheck(bool (*tracksWeapon)(Ptr)) {
     return true;
 }
 bool observeReloadSlots(int (*slotForWornCopy)(Ptr)) {
-    if (!reloadCache || !slotForWornCopy) return false;
+    if (!reload || !slotForWornCopy) return false;
     if (wornReloadSlot) return true;
     // TTWVR saves its active magazine under the first matching base form's
     // holster. Use the equipped instance's key when Field Weapons handles a copy.
-    Ptr site=base+0x3b8c0d, thunk=base+0x2f63a;
+    Ptr site=base+reload->saveSlotCall, thunk=base+reload->slotThunk;
     int rel,tail;
     std::memcpy(&rel,site+1,4);
     std::memcpy(&tail,thunk+1,4);
     Ptr currentKey;
     std::memcpy(&currentKey,site+10,4);
     if (site[0]!=0xe8 || site+5+rel!=thunk || thunk[0]!=0xe9 ||
-        thunk+5+tail!=base+0x23a000 || site[9]!=0xa3 || currentKey!=base+0x124c05c) return false;
+        thunk+5+tail!=base+reload->slot || site[9]!=0xa3 || currentKey!=base+reload->currentKey) return false;
     DWORD old,ignored;
     if (!VirtualProtect(site,5,PAGE_EXECUTE_READWRITE,&old)) return false;
     wornReloadSlot=slotForWornCopy;
@@ -209,19 +197,19 @@ bool observeReloadSlots(int (*slotForWornCopy)(Ptr)) {
     return true;
 }
 bool rememberReload(Ptr gun,Ptr ammo,const ReloadState& state,int numberedSlot) {
-    if (!reloadCache || !gun || !ammo) return false;
+    if (!reload || !gun || !ammo) return false;
     using Remember=void (__cdecl*)(Ptr,int,Ptr,const ReloadState*);
     int slot=numberedSlot>=1 && numberedSlot<=8 ? numberedSlot-1 : reloadSlot(gun);
-    reinterpret_cast<Remember>(base+0x3b8f30)(gun,slot,ammo,&state);
+    reinterpret_cast<Remember>(base+reload->remember)(gun,slot,ammo,&state);
     return true;
 }
 bool readHolsterReload(Ptr gun,int numberedSlot,unsigned& ammoID,ReloadState& state) {
-    if (!reloadCache || !gun || numberedSlot<1 || numberedSlot>8) return false;
+    if (!reload || !gun || numberedSlot<1 || numberedSlot>8) return false;
     // TTWVR looks up the record by (weapon form ID, zero-based hotkey).
     using Find=Ptr (__cdecl*)(unsigned,int);
     unsigned formID;
     std::memcpy(&formID,gun+0xc,sizeof formID);
-    Ptr entry=reinterpret_cast<Find>(base+0x3a1f50)(formID,numberedSlot-1);
+    Ptr entry=reinterpret_cast<Find>(base+reload->find)(formID,numberedSlot-1);
     if (!entry) return false;
     std::memcpy(&ammoID,entry+8,sizeof ammoID);
     std::memcpy(&state,entry+0x10,sizeof state);
@@ -244,9 +232,9 @@ void applyReload(Ptr player,Ptr gun) {
     if (!reloadActive(gun)) return;
     if (wornReloadSlot) {
         int exact=wornReloadSlot(gun);
-        if (exact>=-1) std::memcpy(base+0x124c05c,&exact,sizeof exact);
+        if (exact>=-1) std::memcpy(base+reload->currentKey,&exact,sizeof exact);
     }
-    reinterpret_cast<Apply>(base+0x39a9a0)(player);
+    reinterpret_cast<Apply>(base+reload->restore)(player);
 }
 bool observeHolsters() {
     if (!layout) return false;

@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "../src/Host.h"
+#include "../src/HostLayout.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -30,18 +31,22 @@ extern "C" void exercisePouch(void* site,void* frame,int inside);
 asm("_exercisePouch: pushl %ebp; movl 12(%esp),%ebp; movl 8(%esp),%edx;"
     "cmpl $0,16(%esp); call *%edx; popl %ebp; ret");
 
-void testPouch(host::Ptr base,bool current) {
+void testPouch(host::Ptr base,const host::detail::Layout& layout) {
     assert(host::observePouchReturns());
     unsigned char frame[0x2000]{}, ammo[0x10]{};
-    const int offset=current ? 0x1730 : 0x17b4;
+    // Independent expectations from each host's magazine/spare drop arguments.
+    const bool newest=layout.timestamp==0x6b0b6d02;
+    const int offset=newest ? 0x18b8 : (layout.reload ? 0x1730 : 0x17b4);
+    const unsigned magazineRounds=newest ? 0x1c9f3b0 : (layout.reload ? 0x1c12130 : 0x19f6810);
+    const unsigned spareRounds=newest ? 0x1c9f4ec : (layout.reload ? 0x1c1226c : 0x19f694c);
     auto ammoPtr=ammo;
     std::memcpy(frame+sizeof frame-offset,&ammoPtr,sizeof ammoPtr);
     ammo[4]=0x29;
     unsigned id=0x4241;
     std::memcpy(ammo+0xc,&id,4);
     for (unsigned kind=0;kind<2;++kind) {
-        int site=current ? (kind ? 0x3d4c80 : 0x3d2132) : (kind ? 0x3b729e : 0x3b4a4c);
-        auto rounds=reinterpret_cast<int*>(base+(current ? (kind?0x1c1226c:0x1c12130) : (kind?0x19f694c:0x19f6810)));
+        unsigned site=kind ? layout.spareReturn : layout.magazineReturn;
+        auto rounds=reinterpret_cast<int*>(base+(kind ? spareRounds : magazineRounds));
         const unsigned char ret=0xc3;
         writeBytes(base+site+6,&ret,1);
         writeBytes(base+site+6+(kind?0xe4:0x82),&ret,1);
@@ -54,11 +59,11 @@ void testPouch(host::Ptr base,bool current) {
     }
 }
 
-void testChamber(host::Ptr base,bool current) {
+void testChamber(host::Ptr base,const host::detail::ReloadLayout* reload) {
     static unsigned char pistol{};
     auto tracks=[](host::Ptr gun) { return gun==&pistol; };
-    if (!current) { assert(!host::installChamberCheck(tracks)); return; }
-    host::Ptr sites[]{base+0x39c512,base+0x39ce2f};
+    if (!reload) { assert(!host::installChamberCheck(tracks)); return; }
+    host::Ptr sites[]{base+reload->fireCheck,base+reload->dryCheck};
     int original[2];
     for (int i=0;i<2;++i) std::memcpy(&original[i],sites[i]+1,4);
     const int foreign=original[1]+1;
@@ -69,35 +74,35 @@ void testChamber(host::Ptr base,bool current) {
 
     // Isolate the host's existing veto from the additional check in this mock process.
     const unsigned char allow[]{0x30,0xc0,0xc3}, veto[]{0xb0,0x01,0xc3};
-    auto native=base+0x399d50;
+    auto native=base+reload->veto;
     unsigned char saved[sizeof allow];
     std::memcpy(saved,native,sizeof saved);
-    auto active=reinterpret_cast<host::Ptr*>(base+0x1c11fa4);
-    auto mag=reinterpret_cast<host::Ptr*>(base+0x1c11f8c);
-    auto slide=reinterpret_cast<host::Ptr*>(base+0x1c11f90);
+    auto active=reinterpret_cast<host::Ptr*>(base+reload->gun);
+    auto mag=reinterpret_cast<host::Ptr*>(base+reload->magazine);
+    auto slide=reinterpret_cast<host::Ptr*>(base+reload->slide);
     *mag=*slide=&pistol;
-    base[0x1c11f3d]=1;
-    *reinterpret_cast<int*>(base+0x1c12130)=8;
+    base[reload->active]=1;
+    *reinterpret_cast<int*>(base+reload->rounds)=8;
     for (auto site:sites) {
         int rel;
         std::memcpy(&rel,site+1,4);
         auto blocked=reinterpret_cast<bool (__cdecl*)()>(site+5+rel);
         writeBytes(native,allow,sizeof allow);
         *active=&pistol;
-        base[0x124bf58]=0;
+        base[reload->chambered]=0;
         assert(blocked());
-        base[0x124bf58]=1;
+        base[reload->chambered]=1;
         assert(!blocked());
-        base[0x124bf58]=0;
-        base[0x1c120f7]=1;
+        base[reload->chambered]=0;
+        base[reload->openBolt]=1;
         assert(!blocked()); // open-bolt profile
-        base[0x1c120f7]=0;
-        base[0x1c12930]=1;
+        base[reload->openBolt]=0;
+        base[reload->cylinder]=1;
         assert(!blocked()); // cylinder tracks individual chambers
-        base[0x1c12930]=0;
-        *reinterpret_cast<int*>(base+0x1c1212c)=4;
+        base[reload->cylinder]=0;
+        *reinterpret_cast<int*>(base+reload->magazineState)=4;
         assert(!blocked()); // native magazine ejection
-        *reinterpret_cast<int*>(base+0x1c1212c)=0;
+        *reinterpret_cast<int*>(base+reload->magazineState)=0;
         *slide=nullptr;
         assert(!blocked()); // no physical slide
         *slide=&pistol;
@@ -110,7 +115,7 @@ void testChamber(host::Ptr base,bool current) {
     }
     writeBytes(native,saved,sizeof saved);
     *active=*mag=*slide=nullptr;
-    base[0x1c11f3d]=0;
+    base[reload->active]=0;
 }
 
 int wmain(int argc,wchar_t** argv) {
@@ -131,21 +136,24 @@ int wmain(int argc,wchar_t** argv) {
     if (!base) { std::printf("LoadLibrary failed: %lu\n",GetLastError()); return 3; }
     auto dos=reinterpret_cast<IMAGE_DOS_HEADER*>(base);
     auto nt=reinterpret_cast<IMAGE_NT_HEADERS32*>(base+dos->e_lfanew);
-    const bool current=nt->FileHeader.TimeDateStamp==0x6b07a53e;
-    assert(current || nt->FileHeader.TimeDateStamp==0x6afa9b4f);
-    void** slots[]{reinterpret_cast<void**>(base+(current?0xcf62e8:0xaf3568))+6,
-                   reinterpret_cast<void**>(base+(current?0xcf6450:0xaf36d0))+6};
+    const host::detail::Layout* layout=nullptr;
+    for (const auto& candidate:host::detail::layouts)
+        if (candidate.timestamp==nt->FileHeader.TimeDateStamp) layout=&candidate;
+    assert(layout && nt->OptionalHeader.SizeOfImage==layout->imageSize);
+    const auto* reload=layout->reload;
+    void** slots[]{reinterpret_cast<void**>(base+layout->xrTable)+6,
+                   reinterpret_cast<void**>(base+layout->vrTable)+6};
     auto prior=reinterpret_cast<void*>(precedingPoll);
     for (auto slot : slots) writeBytes(slot,&prior,sizeof prior);
 
-    auto take=base+(current?0x1dc4a0:0x1cd9e0);
+    auto take=base+layout->take;
     const unsigned char original=*take,invalid=0;
     writeBytes(take,&invalid,1);
     assert(!host::connect() && *slots[0]==prior && *slots[1]==prior);
     writeBytes(take,&original,1);
     assert(host::connect() && host::connect());
-    assert(std::strcmp(host::version(),current?"1.1.8":"1.1.7")==0);
-    auto actionCall=base+(current?0x237aab:0x225ecb);
+    assert(std::strcmp(host::version(),layout->version)==0);
+    auto actionCall=base+layout->holsterActionCall;
     int originalTarget, target;
     std::memcpy(&originalTarget,actionCall+1,4);
     const int foreign=originalTarget+1;
@@ -158,9 +166,9 @@ int wmain(int argc,wchar_t** argv) {
     std::memcpy(&target,actionCall+1,4);
     assert(target!=originalTarget);
     auto exactSlot=[](host::Ptr gun) { return gun[0] ? 6 : -1; };
-    assert(host::observeReloadSlots(exactSlot)==current);
-    if (current) {
-        auto site=base+0x3b8c0d;
+    assert(host::observeReloadSlots(exactSlot)==(reload!=nullptr));
+    if (reload) {
+        auto site=base+reload->saveSlotCall;
         int disp;
         std::memcpy(&disp,site+1,4);
         auto resolve=reinterpret_cast<int (__cdecl*)(host::Ptr)>(site+5+disp);
@@ -172,9 +180,9 @@ int wmain(int argc,wchar_t** argv) {
     std::memcpy(gun+0xc,&gunID,sizeof gunID);
     std::memcpy(ammo+0xc,&ammoID,sizeof ammoID);
     host::ReloadState empty{};
-    assert(host::rememberEmptyHolster(gun,ammo,1,empty)==current);
+    assert(host::rememberEmptyHolster(gun,ammo,1,empty)==(reload!=nullptr));
     assert(!host::rememberEmptyHolster(gun,ammo,1,empty));
-    if (current) {
+    if (reload) {
         host::ReloadState loaded{};
         loaded.live=loaded.magazineRounds=7;
         assert(host::rememberReload(gun,ammo,loaded,2));
@@ -183,7 +191,7 @@ int wmain(int argc,wchar_t** argv) {
         empty.magazine=0;
         assert(host::rememberEmptyHolster(gun,ammo,3,empty));
         using Find=host::Ptr (__cdecl*)(unsigned,int);
-        auto find=reinterpret_cast<Find>(base+0x3a1f50);
+        auto find=reinterpret_cast<Find>(base+reload->find);
         auto record=find(gunID,1);
         unsigned savedAmmo{};
         host::ReloadState read{};
@@ -196,8 +204,8 @@ int wmain(int argc,wchar_t** argv) {
         assert(host::readHolsterReload(gun,3,savedAmmo,read) && savedAmmo==ammoID && read.magazine==0);
         assert(!host::readHolsterReload(gun,4,savedAmmo,read));
     }
-    testChamber(base,current);
-    testPouch(base,current);
+    testChamber(base,reload);
+    testPouch(base,*layout);
     for (auto slot : slots) {
         assert(*slot!=prior);
         auto poll=reinterpret_cast<Poll>(*slot);
